@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import threading
 import urllib.request
+import urllib.parse
 import uuid
 import traceback
 from tkinter import filedialog, messagebox
@@ -102,6 +103,7 @@ class FloppaLauncher(ctk.CTk):
         self.sub_logo.pack(pady=(0, 18))
 
         self.btn_play_tab = self.create_nav_button("🎮  Главная", self.show_play_tab)
+        self.btn_mods_tab = self.create_nav_button("📦  Моды", self.show_mods_tab)
         self.btn_skin_tab = self.create_nav_button("👕  Скин и Плащ", self.show_skin_tab)
         self.btn_tweak_tab = self.create_nav_button("⚡  Utility Меню", self.show_tweak_tab)
 
@@ -120,10 +122,12 @@ class FloppaLauncher(ctk.CTk):
         self.main_area.pack_propagate(False)
 
         self.frame_play = ctk.CTkFrame(self.main_area, fg_color="transparent")
+        self.frame_mods = ctk.CTkFrame(self.main_area, fg_color="transparent")
         self.frame_skin = ctk.CTkFrame(self.main_area, fg_color="transparent")
         self.frame_tweak = ctk.CTkFrame(self.main_area, fg_color="transparent")
 
         self.setup_play_tab()
+        self.setup_mods_tab()
         self.setup_skin_tab()
         self.setup_tweak_tab()
 
@@ -185,9 +189,9 @@ class FloppaLauncher(ctk.CTk):
         return btn
 
     def switch_tab(self, active_frame, active_btn):
-        for frame in (self.frame_play, self.frame_skin, self.frame_tweak):
+        for frame in (self.frame_play, self.frame_mods, self.frame_skin, self.frame_tweak):
             frame.pack_forget()
-        for btn in (self.btn_play_tab, self.btn_skin_tab, self.btn_tweak_tab):
+        for btn in (self.btn_play_tab, self.btn_mods_tab, self.btn_skin_tab, self.btn_tweak_tab):
             btn.configure(fg_color="transparent", text_color="white")
 
         active_frame.pack(fill="both", expand=True, padx=22, pady=18)
@@ -195,6 +199,10 @@ class FloppaLauncher(ctk.CTk):
 
     def show_play_tab(self):
         self.switch_tab(self.frame_play, self.btn_play_tab)
+
+    def show_mods_tab(self):
+        self.switch_tab(self.frame_mods, self.btn_mods_tab)
+        self.refresh_installed_mods()
 
     def show_skin_tab(self):
         self.switch_tab(self.frame_skin, self.btn_skin_tab)
@@ -274,6 +282,332 @@ class FloppaLauncher(ctk.CTk):
             command=self.start_launch_thread
         )
         self.play_button.pack(fill="x")
+
+    # --- ВКЛАДКА МОДОВ (MODRINTH + АВТОУСТАНОВКА ВСЕХ ДОП. МОДОВ / ЗАВИСИМОСТЕЙ) ---
+    def setup_mods_tab(self):
+        header_row = ctk.CTkFrame(self.frame_mods, fg_color="transparent")
+        header_row.pack(fill="x")
+
+        title_col = ctk.CTkFrame(header_row, fg_color="transparent")
+        title_col.pack(side="left")
+        ctk.CTkLabel(title_col, text="Менеджер модов (Modrinth)", font=ctk.CTkFont(size=22, weight="bold")).pack(anchor="w")
+        ctk.CTkLabel(title_col, text="Поиск и автозагрузка модов Fabric + всех нужных зависимостей", text_color=PURPLE_LIGHT).pack(anchor="w")
+
+        ctk.CTkButton(
+            header_row, text="📁 Папка mods", width=130, height=34,
+            fg_color="#2d2247", hover_color="#4c1d95", border_width=1, border_color=PURPLE_MAIN,
+            font=ctk.CTkFont(size=12, weight="bold"), command=self.open_mods_folder
+        ).pack(side="right", pady=4)
+
+        search_row = ctk.CTkFrame(self.frame_mods, fg_color="transparent")
+        search_row.pack(fill="x", pady=(10, 6))
+
+        self.mod_search_entry = ctk.CTkEntry(
+            search_row, placeholder_text="Поиск (например: Sodium, Iris, Appleskin, JEI)...",
+            height=36, fg_color=BG_DARK, border_color=PURPLE_MAIN
+        )
+        self.mod_search_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.mod_search_entry.bind("<Return>", lambda e: self.start_mod_search())
+
+        self.btn_mod_search = ctk.CTkButton(
+            search_row, text="🔍 Найти", width=105, height=36,
+            fg_color=PURPLE_MAIN, hover_color=PURPLE_HOVER,
+            font=ctk.CTkFont(size=13, weight="bold"), command=self.start_mod_search
+        )
+        self.btn_mod_search.pack(side="right")
+
+        self.mods_status_label = ctk.CTkLabel(
+            self.frame_mods, text="Введите название мода или нажмите «Найти» (все доп. библиотеки скачаются сами)",
+            text_color=PURPLE_LIGHT, font=ctk.CTkFont(size=11)
+        )
+        self.mods_status_label.pack(anchor="w", pady=(0, 4))
+
+        self.mods_results_scroll = ctk.CTkScrollableFrame(
+            self.frame_mods, height=185, fg_color=CARD_INNER, corner_radius=12,
+            border_width=1, border_color="#382859"
+        )
+        self.mods_results_scroll.pack(fill="x", pady=(0, 8))
+
+        ctk.CTkLabel(
+            self.frame_mods, text="Установленные моды в папке:",
+            font=ctk.CTkFont(size=13, weight="bold"), text_color="white"
+        ).pack(anchor="w", pady=(2, 4))
+
+        self.installed_mods_scroll = ctk.CTkScrollableFrame(
+            self.frame_mods, height=105, fg_color=CARD_INNER, corner_radius=12,
+            border_width=1, border_color="#382859"
+        )
+        self.installed_mods_scroll.pack(fill="both", expand=True)
+
+    def start_mod_search(self):
+        mc_version = self.version_var.get()
+        if mc_version in ("Загрузка...", "Нет сети", ""):
+            self.mods_status_label.configure(text="Сначала дождитесь загрузки версии Minecraft на Главной!", text_color="#f87171")
+            return
+
+        query = self.mod_search_entry.get().strip()
+        self.btn_mod_search.configure(state="disabled")
+        self.mods_status_label.configure(text=f"Поиск модов Fabric для {mc_version}...", text_color=PURPLE_LIGHT)
+
+        for widget in self.mods_results_scroll.winfo_children():
+            widget.destroy()
+
+        threading.Thread(target=self._search_mods_worker, args=(query, mc_version), daemon=True).start()
+
+    def _search_mods_worker(self, query: str, mc_version: str):
+        try:
+            # 1. Ищем с точным совпадением версии игры
+            facets_exact = json.dumps([
+                ["project_type:mod"],
+                ["categories:fabric"],
+                [f"versions:{mc_version}"]
+            ])
+            params = urllib.parse.urlencode({
+                "query": query,
+                "facets": facets_exact,
+                "limit": 20
+            })
+            url = f"https://api.modrinth.com/v2/search?{params}"
+            req = urllib.request.Request(url, headers={"User-Agent": "FloppaLauncher/3.9"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+
+            hits = data.get("hits", [])
+            fallback_used = False
+
+            # 2. Если для новой/нестандартной версии (например 26.3) на Modrinth ещё нет тега версии,
+            # ищем среди всех модов Fabric и подберём совместимый файл при установке
+            if not hits:
+                facets_any_ver = json.dumps([
+                    ["project_type:mod"],
+                    ["categories:fabric"]
+                ])
+                params_fallback = urllib.parse.urlencode({
+                    "query": query,
+                    "facets": facets_any_ver,
+                    "limit": 20
+                })
+                url_fb = f"https://api.modrinth.com/v2/search?{params_fallback}"
+                req_fb = urllib.request.Request(url_fb, headers={"User-Agent": "FloppaLauncher/3.9"})
+                with urllib.request.urlopen(req_fb, timeout=15) as resp_fb:
+                    data_fb = json.loads(resp_fb.read().decode("utf-8"))
+                hits = data_fb.get("hits", [])
+                fallback_used = True
+
+            self.after(0, lambda: self._render_mod_results(hits, mc_version, fallback_used))
+        except Exception as e:
+            self.after(0, lambda: self.mods_status_label.configure(text=f"Ошибка поиска: {e}", text_color="#f87171"))
+        finally:
+            self.after(0, lambda: self.btn_mod_search.configure(state="normal"))
+
+    def _render_mod_results(self, hits, mc_version: str, fallback_used: bool = False):
+        for widget in self.mods_results_scroll.winfo_children():
+            widget.destroy()
+
+        if not hits:
+            self.mods_status_label.configure(text=f"Ничего не найдено для Fabric {mc_version}.", text_color="#f87171")
+            return
+
+        if fallback_used:
+            self.mods_status_label.configure(
+                text=f"Для {mc_version} точных тегов нет — показаны моды Fabric ({len(hits)}) с автоподбором версии:",
+                text_color="#fbbf24"
+            )
+        else:
+            self.mods_status_label.configure(
+                text=f"Найдено модов ({len(hits)}) для Fabric {mc_version}:",
+                text_color=PURPLE_LIGHT
+            )
+
+        for mod in hits:
+            project_id = mod.get("project_id")
+            title = mod.get("title", "Без названия")
+            desc = (mod.get("description") or "").replace("\n", " ")
+            if len(desc) > 72:
+                desc = desc[:69] + "..."
+            downloads = mod.get("downloads", 0)
+
+            card = ctk.CTkFrame(self.mods_results_scroll, fg_color=BG_DARK, corner_radius=8)
+            card.pack(fill="x", pady=3, padx=4)
+
+            info_col = ctk.CTkFrame(card, fg_color="transparent")
+            info_col.pack(side="left", fill="both", expand=True, padx=10, pady=6)
+
+            ctk.CTkLabel(
+                info_col, text=f"{title}  •  ⬇ {downloads:,}".replace(",", " "),
+                font=ctk.CTkFont(size=13, weight="bold"), text_color="white"
+            ).pack(anchor="w")
+            ctk.CTkLabel(
+                info_col, text=desc,
+                font=ctk.CTkFont(size=11), text_color=TEXT_MUTED
+            ).pack(anchor="w")
+
+            dl_btn = ctk.CTkButton(
+                card, text="⬇ Установить", width=110, height=30,
+                fg_color=PURPLE_MAIN, hover_color=PURPLE_HOVER,
+                font=ctk.CTkFont(size=12, weight="bold")
+            )
+            dl_btn.configure(command=lambda pid=project_id, t=title, b=dl_btn: self.start_mod_download(pid, t, mc_version, b))
+            dl_btn.pack(side="right", padx=10)
+
+    def start_mod_download(self, project_id: str, title: str, mc_version: str, btn: ctk.CTkButton):
+        btn.configure(state="disabled", text="Загрузка...")
+        self.mods_status_label.configure(text=f"Скачивание «{title}» и доп. модов...", text_color=PURPLE_LIGHT)
+        threading.Thread(target=self._download_mod_worker, args=(project_id, title, mc_version, btn), daemon=True).start()
+
+    def _fetch_best_fabric_version(self, project_id: str, mc_version: str, version_id: str = None):
+        if version_id:
+            try:
+                v_url = f"https://api.modrinth.com/v2/version/{version_id}"
+                req = urllib.request.Request(v_url, headers={"User-Agent": "FloppaLauncher/3.9"})
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    candidate = json.loads(resp.read().decode("utf-8"))
+                if "fabric" in candidate.get("loaders", []) and mc_version in candidate.get("game_versions", []):
+                    return candidate
+            except Exception:
+                pass
+
+        # 1. Пробуем точную версию игры + fabric
+        api_exact = (
+            f"https://api.modrinth.com/v2/project/{project_id}/version"
+            f"?loaders=%5B%22fabric%22%5D&game_versions=%5B%22{mc_version}%22%5D"
+        )
+        req = urllib.request.Request(api_exact, headers={"User-Agent": "FloppaLauncher/3.9"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            versions_data = json.loads(resp.read().decode("utf-8"))
+        if versions_data:
+            return versions_data[0]
+
+        # 2. Если точной версии нет (например, для новой 26.3), берём последнюю доступную версию для Fabric
+        api_any = f"https://api.modrinth.com/v2/project/{project_id}/version?loaders=%5B%22fabric%22%5D"
+        req_any = urllib.request.Request(api_any, headers={"User-Agent": "FloppaLauncher/3.9"})
+        with urllib.request.urlopen(req_any, timeout=15) as resp_any:
+            versions_any = json.loads(resp_any.read().decode("utf-8"))
+        if versions_any:
+            return versions_any[0]
+
+        return None
+
+    def _install_mod_with_dependencies(self, project_id: str, mc_version: str, visited: set, installed_names: list, version_id: str = None, is_root: bool = False):
+        if not project_id or project_id in visited:
+            return
+        visited.add(project_id)
+
+        version_obj = self._fetch_best_fabric_version(project_id, mc_version, version_id)
+        if version_obj is None:
+            if is_root:
+                raise RuntimeError("У этого мода нет версий под Fabric")
+            return
+
+        files = version_obj.get("files", [])
+        if not files:
+            if is_root:
+                raise RuntimeError("Файл мода не найден")
+            return
+
+        primary_file = next((f for f in files if f.get("primary")), files[0])
+        jar_url = primary_file["url"]
+        jar_name = primary_file["filename"]
+
+        os.makedirs(self.mods_dir, exist_ok=True)
+        dest_jar = os.path.join(self.mods_dir, jar_name)
+
+        if not os.path.exists(dest_jar):
+            self.after(0, lambda n=jar_name: self.mods_status_label.configure(text=f"Загрузка файла: {n}...", text_color=PURPLE_LIGHT))
+            dl_req = urllib.request.Request(jar_url, headers={"User-Agent": "FloppaLauncher/3.9"})
+            with urllib.request.urlopen(dl_req, timeout=30) as jar_resp, open(dest_jar, "wb") as out_f:
+                out_f.write(jar_resp.read())
+            installed_names.append(jar_name)
+
+        # Рекурсивно устанавливаем все обязательные (required) и вложенные (embedded) доп. моды
+        for dep in version_obj.get("dependencies", []):
+            dep_type = dep.get("dependency_type")
+            if dep_type in ("required", "embedded"):
+                dep_proj_id = dep.get("project_id")
+                dep_ver_id = dep.get("version_id")
+                if not dep_proj_id and dep_ver_id:
+                    try:
+                        v_url = f"https://api.modrinth.com/v2/version/{dep_ver_id}"
+                        v_req = urllib.request.Request(v_url, headers={"User-Agent": "FloppaLauncher/3.9"})
+                        with urllib.request.urlopen(v_req, timeout=15) as v_resp:
+                            dep_proj_id = json.loads(v_resp.read().decode("utf-8")).get("project_id")
+                    except Exception:
+                        pass
+
+                if dep_proj_id:
+                    try:
+                        self._install_mod_with_dependencies(dep_proj_id, mc_version, visited, installed_names, dep_ver_id, is_root=False)
+                    except Exception as dep_err:
+                        print(f"Не удалось скачать зависимость {dep_proj_id}:", dep_err)
+
+    def _download_mod_worker(self, project_id: str, title: str, mc_version: str, btn: ctk.CTkButton):
+        try:
+            visited = set()
+            installed_names = []
+            self._install_mod_with_dependencies(project_id, mc_version, visited, installed_names, is_root=True)
+
+            def on_success():
+                btn.configure(text="✔ Установлен", fg_color="#2d2247")
+                if len(installed_names) > 1:
+                    deps_count = len(installed_names) - 1
+                    self.mods_status_label.configure(
+                        text=f"Установлен «{title}» + доп. моды ({deps_count} шт.)!",
+                        text_color="#a855f7"
+                    )
+                elif len(installed_names) == 1:
+                    self.mods_status_label.configure(
+                        text=f"Мод «{title}» ({installed_names[0]}) успешно установлен!",
+                        text_color="#a855f7"
+                    )
+                else:
+                    self.mods_status_label.configure(
+                        text=f"Мод «{title}» и все зависимости уже установлены!",
+                        text_color="#a855f7"
+                    )
+                self.refresh_installed_mods()
+
+            self.after(0, on_success)
+        except Exception as e:
+            def on_error():
+                btn.configure(state="normal", text="⬇ Установить")
+                self.mods_status_label.configure(text=f"Ошибка установки «{title}»: {e}", text_color="#f87171")
+
+            self.after(0, on_error)
+
+    def refresh_installed_mods(self):
+        for widget in self.installed_mods_scroll.winfo_children():
+            widget.destroy()
+
+        os.makedirs(self.mods_dir, exist_ok=True)
+        jars = [f for f in os.listdir(self.mods_dir) if f.endswith(".jar")]
+
+        if not jars:
+            ctk.CTkLabel(
+                self.installed_mods_scroll, text="Папка mods пока пуста",
+                font=ctk.CTkFont(size=11), text_color=TEXT_MUTED
+            ).pack(anchor="w", padx=10, pady=6)
+            return
+
+        for fname in sorted(jars):
+            row = ctk.CTkFrame(self.installed_mods_scroll, fg_color=BG_DARK, corner_radius=6)
+            row.pack(fill="x", pady=2, padx=4)
+
+            ctk.CTkLabel(row, text=f"🧩 {fname}", font=ctk.CTkFont(size=11), text_color="white").pack(side="left", padx=8, pady=3)
+            ctk.CTkButton(
+                row, text="🗑", width=28, height=22,
+                fg_color="#3b1828", hover_color="#7f1d1d",
+                command=lambda f=fname: self.delete_installed_mod(f)
+            ).pack(side="right", padx=6, pady=2)
+
+    def delete_installed_mod(self, fname: str):
+        target = os.path.join(self.mods_dir, fname)
+        if os.path.exists(target):
+            try:
+                os.remove(target)
+                self.mods_status_label.configure(text=f"Удалён файл: {fname}", text_color=PURPLE_LIGHT)
+            except Exception as e:
+                self.mods_status_label.configure(text=f"Не удалось удалить {fname}: {e}", text_color="#f87171")
+        self.refresh_installed_mods()
 
     def setup_skin_tab(self):
         ctk.CTkLabel(self.frame_skin, text="Гардероб и 2D Предпросмотр", font=ctk.CTkFont(size=22, weight="bold")).pack(anchor="w")
